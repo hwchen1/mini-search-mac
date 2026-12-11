@@ -15,6 +15,7 @@
 - **完整网址 & 多引擎快捷前缀**：
   - 自动识别域名 / `https://` / `localhost:端口` / `chrome://` 并直达
   - **大写 `G ` + 问题**：直达 Gemini 提问（配合 [Mini Search - Gemini Helper](https://github.com/hwchen1/mini-search-gemini-helper) 自动填入并发送；同时自动复制到剪贴板兜底）
+  - **`ds ` + 问题**：直达 DeepSeek 对话（同样支持自动填入并发送 + 剪贴板兜底）
   - **小写 `g `**：Google 搜索 ｜ **`b `**：百度 ｜ **`gh `**：GitHub ｜ **`bi `**：B 站 ｜ **`zh `**：知乎 ｜ **`yt `**：YouTube
 - **轻量常驻菜单栏**：不占 Dock，支持本地历史补全、默认搜索引擎切换（Google / 百度 / Bing / DDG）以及 `⌘C`/`⌘V`/`⌘A`。
 

@@ -22,6 +22,7 @@ let exactCasePrefixEngines: [String: SearchEngine] = [
 ]
 
 let prefixEngines: [String: SearchEngine] = [
+    "ds": SearchEngine(id: "deepseek", label: "DeepSeek", template: "https://chat.deepseek.com/?ms_prompt=%s"),
     "b": SearchEngine(id: "baidu", label: "百度", template: "https://www.baidu.com/s?wd=%s"),
     "bi": SearchEngine(id: "bilibili", label: "B站", template: "https://search.bilibili.com/all?keyword=%s"),
     "gh": SearchEngine(id: "github", label: "GitHub", template: "https://github.com/search?q=%s"),
@@ -65,12 +66,13 @@ func resolveInput(_ raw: String, defaultEngineId: String) -> ResolvedTarget? {
             allowed.remove(charactersIn: "&+=?#")
             let encoded = query.addingPercentEncoding(withAllowedCharacters: allowed) ?? query
             let target = eng.template.replacingOccurrences(of: "%s", with: encoded)
-            let verb = eng.id == "gemini" ? "问 Gemini" : "使用 \(eng.label) 搜索"
+            let isAiChat = (eng.id == "gemini" || eng.id == "deepseek")
+            let verb = isAiChat ? "问 \(eng.label)" : "使用 \(eng.label) 搜索"
             return ResolvedTarget(
                 url: target,
                 title: "\(verb)「\(query)」",
                 isUrl: false,
-                clipboardText: eng.id == "gemini" ? query : nil
+                clipboardText: isAiChat ? query : nil
             )
         }
     }
@@ -407,7 +409,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         iconView.translatesAutoresizingMaskIntoConstraints = false
 
         searchField = NSTextField()
-        searchField.placeholderString = "输入网址或搜索（G 问Gemini · g Google · b 百度 · gh GitHub）"
+        searchField.placeholderString = "输入网址或搜索（G Gemini · ds DeepSeek · g Google · b 百度）"
         searchField.isBordered = false
         searchField.isBezeled = false
         searchField.drawsBackground = false
@@ -448,7 +450,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         listStack.spacing = 4
         listStack.translatesAutoresizingMaskIntoConstraints = false
 
-        let footerLabel = NSTextField(labelWithString: "Enter 新窗口  ·  ⌘Enter 极简窗  ·  Esc 关闭  ·  G Gemini / g Google / b / gh / bi / zh / yt")
+        let footerLabel = NSTextField(labelWithString: "Enter 新窗口  ·  ⌘Enter 极简窗  ·  Esc 关闭  ·  G Gemini / ds DeepSeek / g / b / gh / bi / zh / yt")
         footerLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .regular)
         footerLabel.textColor = NSColor(white: 1.0, alpha: 0.42)
         footerLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -597,7 +599,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         var newRows: [RowItem] = []
 
         if let resolved = resolveInput(query, defaultEngineId: defaultEngineId) {
-            let badgeText = resolved.isUrl ? "打开网址" : (resolved.clipboardText != nil ? "Gemini" : "搜索")
+            let badgeText: String
+            if resolved.isUrl {
+                badgeText = "打开网址"
+            } else if resolved.url.contains("gemini.google.com") {
+                badgeText = "Gemini"
+            } else if resolved.url.contains("chat.deepseek.com") {
+                badgeText = "DeepSeek"
+            } else {
+                badgeText = "搜索"
+            }
             newRows.append(RowItem(
                 title: resolved.title,
                 subtitle: resolved.url,
