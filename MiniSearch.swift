@@ -222,8 +222,8 @@ final class SuggestionRowView: NSView {
         didSet {
             wantsLayer = true
             if isSelected {
-                layer?.backgroundColor = NSColor(calibratedRed: 0.20, green: 0.78, blue: 0.45, alpha: 0.22).cgColor
-                layer?.borderColor = NSColor(calibratedRed: 0.28, green: 0.87, blue: 0.50, alpha: 0.62).cgColor
+                layer?.backgroundColor = NSColor(calibratedRed: 52.0/255.0, green: 168.0/255.0, blue: 83.0/255.0, alpha: 0.20).cgColor
+                layer?.borderColor = NSColor(calibratedRed: 52.0/255.0, green: 168.0/255.0, blue: 83.0/255.0, alpha: 0.55).cgColor
                 layer?.borderWidth = 1
             } else {
                 layer?.backgroundColor = NSColor.clear.cgColor
@@ -252,11 +252,11 @@ final class SuggestionRowView: NSView {
 
         badgeLabel.stringValue = badge
         badgeLabel.font = NSFont.systemFont(ofSize: 10, weight: .medium)
-        badgeLabel.textColor = NSColor(calibratedRed: 0.53, green: 0.94, blue: 0.67, alpha: 0.98)
+        badgeLabel.textColor = NSColor(calibratedRed: 129.0/255.0, green: 201.0/255.0, blue: 149.0/255.0, alpha: 0.96)
         badgeLabel.alignment = .center
         badgeLabel.wantsLayer = true
         badgeLabel.layer?.cornerRadius = 5
-        badgeLabel.layer?.backgroundColor = NSColor(calibratedRed: 0.20, green: 0.78, blue: 0.45, alpha: 0.18).cgColor
+        badgeLabel.layer?.backgroundColor = NSColor(calibratedRed: 52.0/255.0, green: 168.0/255.0, blue: 83.0/255.0, alpha: 0.18).cgColor
         badgeLabel.translatesAutoresizingMaskIntoConstraints = false
 
         addSubview(titleLabel)
@@ -405,7 +405,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         // Top input row
         let iconView = NSImageView()
         iconView.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)
-        iconView.contentTintColor = NSColor(calibratedRed: 0.28, green: 0.87, blue: 0.50, alpha: 1.0)
+        iconView.contentTintColor = NSColor(calibratedRed: 52.0/255.0, green: 168.0/255.0, blue: 83.0/255.0, alpha: 1.0)
         iconView.translatesAutoresizingMaskIntoConstraints = false
 
         searchField = NSTextField()
@@ -423,10 +423,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         engineButton.bezelStyle = .inline
         engineButton.isBordered = false
         engineButton.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-        engineButton.contentTintColor = NSColor(calibratedRed: 0.53, green: 0.94, blue: 0.67, alpha: 1.0)
+        engineButton.contentTintColor = NSColor(calibratedRed: 129.0/255.0, green: 201.0/255.0, blue: 149.0/255.0, alpha: 1.0)
         engineButton.wantsLayer = true
         engineButton.layer?.cornerRadius = 6
-        engineButton.layer?.backgroundColor = NSColor(calibratedRed: 0.20, green: 0.78, blue: 0.45, alpha: 0.18).cgColor
+        engineButton.layer?.backgroundColor = NSColor(calibratedRed: 52.0/255.0, green: 168.0/255.0, blue: 83.0/255.0, alpha: 0.18).cgColor
         engineButton.translatesAutoresizingMaskIntoConstraints = false
 
         modeButton = NSButton(title: useAppWindowMode ? "极简窗" : "新窗口", target: self, action: #selector(toggleWindowMode))
