@@ -652,23 +652,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             ))
         }
 
-        // Only expand suggestions when user starts typing (like macOS Spotlight!), or show compact history when typing
-        if !query.isEmpty {
-            let hist = historyStore.search(query)
-            for h in hist {
-                if newRows.contains(where: { $0.url == h.url }) { continue }
-                newRows.append(RowItem(
-                    title: h.input,
-                    subtitle: h.url,
-                    badge: "历史",
-                    symbol: h.isUrl ? "globe" : "clock",
-                    url: h.url,
-                    rawInput: h.input,
-                    isUrl: h.isUrl,
-                    clipboardText: nil
-                ))
-                if newRows.count >= 7 { break }
-            }
+        // Show matching history (or recent history immediately when opening)
+        let hist = historyStore.search(query)
+        for h in hist {
+            if newRows.contains(where: { $0.url == h.url }) { continue }
+            newRows.append(RowItem(
+                title: h.input,
+                subtitle: h.url,
+                badge: "历史",
+                symbol: h.isUrl ? "globe" : "clock",
+                url: h.url,
+                rawInput: h.input,
+                isUrl: h.isUrl,
+                clipboardText: nil
+            ))
+            if newRows.count >= 7 { break }
         }
 
         rows = newRows
