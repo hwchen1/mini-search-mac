@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import SQLite3
 
 // MARK: - Search Engine & URL Resolution
 
@@ -315,6 +316,403 @@ final class HistoryStore {
     }
 }
 
+// MARK: - Chrome History & Bookmarks Reader
+
+enum ChromeItemKind {
+    case visit
+    case search
+    case bookmark
+}
+
+struct ChromeItem {
+    let title: String
+    let url: String
+    let canonicalUrl: String
+    let host: String
+    let searchBlob: String
+    let kind: ChromeItemKind
+    let visitCount: Int
+    let typedCount: Int
+    let lastVisitTime: Int64 // WebKit microseconds since 1601-01-01 UTC
+}
+
+func canonicalizeUrl(_ raw: String) -> String {
+    var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if s.hasSuffix("/") && s.count > 9 {
+        s.removeLast()
+    }
+    return s
+}
+
+private func extractHost(_ rawUrl: String) -> String {
+    guard let host = URL(string: rawUrl)?.host?.lowercased() else { return "" }
+    return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+}
+
+final class ChromeHistoryStore {
+    private let queue = DispatchQueue(label: "com.local.minisearch.chrome-history", qos: .userInitiated)
+    private let lock = NSLock()
+    private var recentItems: [ChromeItem] = []
+    private var bookmarks: [ChromeItem] = []
+    private var lastRefreshDate: Date = .distantPast
+    private var isRefreshing = false
+
+    func refreshAsync(force: Bool = false, minInterval: TimeInterval = 6.0, onUpdated: (() -> Void)? = nil) {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            self.lock.lock()
+            let shouldSkip = self.isRefreshing || (!force && Date().timeIntervalSince(self.lastRefreshDate) < minInterval)
+            if !shouldSkip {
+                self.isRefreshing = true
+            }
+            self.lock.unlock()
+            if shouldSkip { return }
+
+            let (loadedRecent, loadedBookmarks) = self.loadAllProfiles()
+
+            self.lock.lock()
+            self.recentItems = loadedRecent
+            self.bookmarks = loadedBookmarks
+            self.lastRefreshDate = Date()
+            self.isRefreshing = false
+            self.lock.unlock()
+
+            if let onUpdated = onUpdated {
+                DispatchQueue.main.async {
+                    onUpdated()
+                }
+            }
+        }
+    }
+
+    func search(_ query: String, limit: Int = 7) -> [ChromeItem] {
+        lock.lock()
+        let currentRecent = recentItems
+        let currentBookmarks = bookmarks
+        lock.unlock()
+
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.isEmpty {
+            return Array(currentRecent.prefix(limit))
+        }
+
+        let tokens = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !tokens.isEmpty else { return Array(currentRecent.prefix(limit)) }
+
+        // WebKit epoch (1601-01-01) offset from Unix epoch (1970-01-01) in seconds
+        let nowWebKitUs = Int64((Date().timeIntervalSince1970 + 11644473600.0) * 1_000_000.0)
+        let dayUs: Int64 = 86_400 * 1_000_000
+
+        var scored: [(item: ChromeItem, score: Int)] = []
+        scored.reserveCapacity(64)
+
+        func evaluate(_ item: ChromeItem) {
+            for token in tokens {
+                if !item.searchBlob.contains(token) { return }
+            }
+            var score = 0
+            let lowerTitle = item.title.lowercased()
+            if item.host == trimmed || lowerTitle == trimmed {
+                score += 180
+            } else if item.host.hasPrefix(trimmed) {
+                score += 130
+            } else if lowerTitle.hasPrefix(trimmed) {
+                score += 110
+            } else if item.host.contains(trimmed) {
+                score += 75
+            } else if lowerTitle.contains(trimmed) {
+                score += 55
+            } else if let firstTok = tokens.first, (item.host.hasPrefix(firstTok) || lowerTitle.hasPrefix(firstTok)) {
+                score += 45
+            }
+
+            switch item.kind {
+            case .bookmark:
+                score += 55
+            case .visit:
+                score += 20
+            case .search:
+                score += 15
+            }
+
+            score += min(item.typedCount * 14, 70)
+            score += min(item.visitCount * 2, 45)
+
+            if item.lastVisitTime > 0 {
+                let ageUs = max(0, nowWebKitUs - item.lastVisitTime)
+                if ageUs < dayUs {
+                    score += 65
+                } else if ageUs < dayUs * 7 {
+                    score += 40
+                } else if ageUs < dayUs * 30 {
+                    score += 18
+                }
+            }
+
+            scored.append((item, score))
+        }
+
+        for item in currentBookmarks { evaluate(item) }
+        for item in currentRecent { evaluate(item) }
+
+        scored.sort {
+            if $0.score != $1.score { return $0.score > $1.score }
+            return $0.item.lastVisitTime > $1.item.lastVisitTime
+        }
+
+        var result: [ChromeItem] = []
+        var seenUrls = Set<String>()
+        var seenSearchTerms = Set<String>()
+        for entry in scored {
+            let item = entry.item
+            if item.kind == .search {
+                let termKey = item.title.lowercased()
+                if seenSearchTerms.contains(termKey) { continue }
+                seenSearchTerms.insert(termKey)
+            } else {
+                if seenUrls.contains(item.canonicalUrl) { continue }
+                seenUrls.insert(item.canonicalUrl)
+            }
+            result.append(item)
+            if result.count >= limit { break }
+        }
+        return result
+    }
+
+    private func discoverChromeProfileDirs() -> [URL] {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let chromeRoot = home.appendingPathComponent("Library/Application Support/Google/Chrome", isDirectory: true)
+        guard let children = try? FileManager.default.contentsOfDirectory(
+            at: chromeRoot,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        var dirs: [URL] = []
+        for url in children {
+            let name = url.lastPathComponent
+            guard name == "Default" || name.hasPrefix("Profile ") else { continue }
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                dirs.append(url)
+            }
+        }
+        // Prefer Default first
+        dirs.sort { a, b in
+            if a.lastPathComponent == "Default" { return true }
+            if b.lastPathComponent == "Default" { return false }
+            return a.lastPathComponent < b.lastPathComponent
+        }
+        return dirs
+    }
+
+    private func loadAllProfiles() -> ([ChromeItem], [ChromeItem]) {
+        let profileDirs = discoverChromeProfileDirs()
+        var visitsByCanonical: [String: ChromeItem] = [:]
+        var searchesByTerm: [String: ChromeItem] = [:]
+        var searchUrls = Set<String>()
+        var bookmarksByCanonical: [String: ChromeItem] = [:]
+
+        for dir in profileDirs {
+            // 1. Read History SQLite via temporary copy so Chrome's write lock never blocks us
+            let historySrc = dir.appendingPathComponent("History")
+            if FileManager.default.isReadableFile(atPath: historySrc.path) {
+                let (profileSearches, profileVisits, profileSearchUrls) = readHistorySQLite(at: historySrc)
+                for su in profileSearchUrls {
+                    searchUrls.insert(su)
+                }
+                for item in profileSearches {
+                    let key = item.title.lowercased()
+                    if let existing = searchesByTerm[key], existing.lastVisitTime >= item.lastVisitTime {
+                        continue
+                    }
+                    searchesByTerm[key] = item
+                }
+                for item in profileVisits {
+                    if let existing = visitsByCanonical[item.canonicalUrl], existing.lastVisitTime >= item.lastVisitTime {
+                        continue
+                    }
+                    visitsByCanonical[item.canonicalUrl] = item
+                }
+            }
+
+            // 2. Read Bookmarks JSON
+            let bookmarksSrc = dir.appendingPathComponent("Bookmarks")
+            if FileManager.default.isReadableFile(atPath: bookmarksSrc.path) {
+                for bm in readBookmarksJSON(at: bookmarksSrc) {
+                    if bookmarksByCanonical[bm.canonicalUrl] == nil {
+                        bookmarksByCanonical[bm.canonicalUrl] = bm
+                    }
+                }
+            }
+        }
+
+        // Combine visits (excluding raw search-engine result URLs already covered by clean search terms) + searches
+        var combinedRecent: [ChromeItem] = []
+        combinedRecent.reserveCapacity(visitsByCanonical.count + searchesByTerm.count)
+        for item in visitsByCanonical.values {
+            if searchUrls.contains(item.canonicalUrl) { continue }
+            combinedRecent.append(item)
+        }
+        combinedRecent.append(contentsOf: searchesByTerm.values)
+        combinedRecent.sort { $0.lastVisitTime > $1.lastVisitTime }
+
+        return (Array(combinedRecent.prefix(3500)), Array(bookmarksByCanonical.values))
+    }
+
+    private func readHistorySQLite(at srcURL: URL) -> ([ChromeItem], [ChromeItem], Set<String>) {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("minisearch-chrome-\(UUID().uuidString)", isDirectory: true)
+        guard (try? fm.createDirectory(at: tempDir, withIntermediateDirectories: true)) != nil else {
+            return ([], [], [])
+        }
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let dstDB = tempDir.appendingPathComponent("History")
+        guard (try? fm.copyItem(at: srcURL, to: dstDB)) != nil else {
+            return ([], [], [])
+        }
+        // Copy WAL/SHM sidecars if Chrome uses WAL journal mode
+        for suffix in ["-wal", "-shm"] {
+            let sidecarSrc = URL(fileURLWithPath: srcURL.path + suffix)
+            let sidecarDst = URL(fileURLWithPath: dstDB.path + suffix)
+            if fm.fileExists(atPath: sidecarSrc.path) {
+                try? fm.copyItem(at: sidecarSrc, to: sidecarDst)
+            }
+        }
+
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(dstDB.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let handle = db else {
+            if db != nil { sqlite3_close(db) }
+            return ([], [], [])
+        }
+        defer { sqlite3_close(handle) }
+
+        var searches: [ChromeItem] = []
+        var visits: [ChromeItem] = []
+        var searchUrls = Set<String>()
+
+        // Query 1: Chrome search queries from keyword_search_terms
+        let searchSQL = """
+            SELECT k.term, u.url, u.visit_count, u.last_visit_time
+            FROM keyword_search_terms k
+            JOIN urls u ON k.url_id = u.id
+            WHERE k.term IS NOT NULL AND length(trim(k.term)) > 0
+            ORDER BY u.last_visit_time DESC
+            LIMIT 800
+            """
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(handle, searchSQL, -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let termC = sqlite3_column_text(stmt, 0),
+                      let urlC = sqlite3_column_text(stmt, 1) else { continue }
+                let term = String(cString: termC).trimmingCharacters(in: .whitespacesAndNewlines)
+                let url = String(cString: urlC)
+                guard !term.isEmpty, url.hasPrefix("http://") || url.hasPrefix("https://") else { continue }
+                let visitCount = Int(sqlite3_column_int(stmt, 2))
+                let lastVisit = sqlite3_column_int64(stmt, 3)
+                let canonical = canonicalizeUrl(url)
+                searchUrls.insert(canonical)
+                let host = extractHost(url)
+                searches.append(ChromeItem(
+                    title: term,
+                    url: url,
+                    canonicalUrl: canonical,
+                    host: host,
+                    searchBlob: "\(term.lowercased()) \(host)",
+                    kind: .search,
+                    visitCount: visitCount,
+                    typedCount: 1,
+                    lastVisitTime: lastVisit
+                ))
+            }
+        }
+        sqlite3_finalize(stmt)
+
+        // Query 2: Visited webpages from urls
+        let visitsSQL = """
+            SELECT url, title, visit_count, typed_count, last_visit_time
+            FROM urls
+            WHERE hidden = 0 AND (url LIKE 'http://%' OR url LIKE 'https://%')
+            ORDER BY last_visit_time DESC
+            LIMIT 4000
+            """
+        stmt = nil
+        if sqlite3_prepare_v2(handle, visitsSQL, -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let urlC = sqlite3_column_text(stmt, 0) else { continue }
+                let url = String(cString: urlC)
+                let rawTitle = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
+                let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                let visitCount = Int(sqlite3_column_int(stmt, 2))
+                let typedCount = Int(sqlite3_column_int(stmt, 3))
+                let lastVisit = sqlite3_column_int64(stmt, 4)
+                let canonical = canonicalizeUrl(url)
+                let host = extractHost(url)
+                let displayTitle = title.isEmpty ? (host.isEmpty ? url : host) : title
+                visits.append(ChromeItem(
+                    title: displayTitle,
+                    url: url,
+                    canonicalUrl: canonical,
+                    host: host,
+                    searchBlob: "\(displayTitle.lowercased()) \(url.lowercased())",
+                    kind: .visit,
+                    visitCount: visitCount,
+                    typedCount: typedCount,
+                    lastVisitTime: lastVisit
+                ))
+            }
+        }
+        sqlite3_finalize(stmt)
+
+        return (searches, visits, searchUrls)
+    }
+
+    private func readBookmarksJSON(at srcURL: URL) -> [ChromeItem] {
+        guard let data = try? Data(contentsOf: srcURL),
+              let rootObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let roots = rootObj["roots"] as? [String: Any] else {
+            return []
+        }
+
+        var items: [ChromeItem] = []
+        func walk(_ node: [String: Any]) {
+            let type = node["type"] as? String ?? ""
+            if type == "url",
+               let url = node["url"] as? String,
+               (url.hasPrefix("http://") || url.hasPrefix("https://")) {
+                let rawName = (node["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let host = extractHost(url)
+                let title = rawName.isEmpty ? (host.isEmpty ? url : host) : rawName
+                items.append(ChromeItem(
+                    title: title,
+                    url: url,
+                    canonicalUrl: canonicalizeUrl(url),
+                    host: host,
+                    searchBlob: "\(title.lowercased()) \(url.lowercased())",
+                    kind: .bookmark,
+                    visitCount: 1,
+                    typedCount: 1,
+                    lastVisitTime: 0
+                ))
+            } else if let children = node["children"] as? [[String: Any]] {
+                for child in children {
+                    walk(child)
+                }
+            }
+        }
+
+        for (_, value) in roots {
+            if let dict = value as? [String: Any] {
+                walk(dict)
+            }
+        }
+        return items
+    }
+}
+
 // MARK: - Chrome Launcher
 
 func openInNewChromeWindow(_ urlString: String, appMode: Bool = false) {
@@ -511,6 +909,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private var panelHeightConstraint: NSLayoutConstraint!
     private var hotKeyRef: EventHotKeyRef?
     private let historyStore = HistoryStore()
+    private let chromeHistoryStore = ChromeHistoryStore()
 
     private var rows: [RowItem] = []
     private var selectedIndex: Int = 0
@@ -531,6 +930,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         setupStatusBar()
         setupPanel()
         registerGlobalHotKey()
+        chromeHistoryStore.refreshAsync(force: true)
     }
 
     private func setupMainMenu() {
@@ -773,6 +1173,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         modeButton.title = useAppWindowMode ? "极简窗" : "新窗口"
         visualView.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
         refreshRows()
+        chromeHistoryStore.refreshAsync(minInterval: 5.0) { [weak self] in
+            guard let self = self, self.panel.isVisible, self.selectedIndex <= 0 else { return }
+            self.refreshRows()
+        }
 
         // Classic Spotlight placement: centered horizontally, ~21% down from top of active screen
         let mouseLoc = NSEvent.mouseLocation
@@ -799,6 +1203,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private func refreshRows() {
         let query = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         var newRows: [RowItem] = []
+        var seenCanonicalUrls = Set<String>()
+        var seenSearchTitles = Set<String>()
 
         if let resolved = resolveInput(query, defaultEngineId: defaultEngineId) {
             newRows.append(RowItem(
@@ -811,12 +1217,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 isUrl: resolved.isUrl,
                 clipboardText: resolved.clipboardText
             ))
+            seenCanonicalUrls.insert(canonicalizeUrl(resolved.url))
         }
 
-        // Show matching history (or recent history immediately when opening)
+        // 1. MiniSearch local history (cap to 3 when empty so Chrome's recent visits & searches also appear immediately)
+        let localLimit = query.isEmpty ? 3 : 4
         let hist = historyStore.search(query)
+        var localAdded = 0
         for h in hist {
-            if newRows.contains(where: { $0.url == h.url }) { continue }
+            let canon = canonicalizeUrl(h.url)
+            if seenCanonicalUrls.contains(canon) { continue }
+            seenCanonicalUrls.insert(canon)
+            if !h.isUrl {
+                seenSearchTitles.insert(h.input.lowercased())
+            }
             newRows.append(RowItem(
                 title: h.input,
                 subtitle: h.url,
@@ -827,7 +1241,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 isUrl: h.isUrl,
                 clipboardText: nil
             ))
-            if newRows.count >= 7 { break }
+            localAdded += 1
+            if localAdded >= localLimit || newRows.count >= 7 { break }
+        }
+
+        // 2. Chrome Bookmarks, Visited Pages & Search History
+        if newRows.count < 7 {
+            let chromeMatches = chromeHistoryStore.search(query, limit: 12)
+            for item in chromeMatches {
+                if item.kind == .search {
+                    let termKey = item.title.lowercased()
+                    if seenSearchTitles.contains(termKey) { continue }
+                    seenSearchTitles.insert(termKey)
+                } else {
+                    if seenCanonicalUrls.contains(item.canonicalUrl) { continue }
+                    seenCanonicalUrls.insert(item.canonicalUrl)
+                }
+
+                let badge: String
+                let symbol: String
+                let isUrlItem: Bool
+                switch item.kind {
+                case .bookmark:
+                    badge = "书签"
+                    symbol = "star.fill"
+                    isUrlItem = true
+                case .visit:
+                    badge = "Chrome"
+                    symbol = "globe"
+                    isUrlItem = true
+                case .search:
+                    badge = "Chrome 搜索"
+                    symbol = "magnifyingglass"
+                    isUrlItem = false
+                }
+
+                newRows.append(RowItem(
+                    title: item.title,
+                    subtitle: item.url,
+                    badge: badge,
+                    symbol: symbol,
+                    url: item.url,
+                    rawInput: item.title,
+                    isUrl: isUrlItem,
+                    clipboardText: nil
+                ))
+                if newRows.count >= 7 { break }
+            }
         }
 
         rows = newRows

@@ -36,7 +36,7 @@ cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
 EOF
 
 echo "Compiling MiniSearch..."
-swiftc -O "$SCRIPT_DIR/MiniSearch.swift" -o "$APP_DIR/Contents/MacOS/MiniSearch" -framework AppKit -framework Carbon
+swiftc -O "$SCRIPT_DIR/MiniSearch.swift" -o "$APP_DIR/Contents/MacOS/MiniSearch" -framework AppKit -framework Carbon -lsqlite3
 
 if [ -f "$SCRIPT_DIR/AppIcon.icns" ]; then
   cp "$SCRIPT_DIR/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
