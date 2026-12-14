@@ -50,13 +50,172 @@ struct HistoryEntry: Codable, Equatable {
     let isUrl: Bool
 }
 
+// High-confidence TLDs that rarely collide with normal search terms, filenames, or code expressions
+private let strongBareTLDs: Set<String> = [
+    "com", "org", "net", "edu", "gov", "mil", "int",
+    "cn", "hk", "tw", "jp", "kr", "uk", "de", "fr", "au", "ca", "sg", "eu", "ru",
+    "nl", "ch", "es", "br", "se", "dk", "fi", "nz", "ie", "pt", "gr", "cz", "hu",
+    "ro", "ua", "il", "za", "mx", "ar", "cl", "tr", "vn", "th", "my", "ph",
+    "io", "ai", "dev", "app", "co", "tv", "cc", "gg", "xyz", "me", "fm", "vc",
+    "im", "ly", "icu", "vip", "biz", "mobi", "wang", "ltd"
+]
+
+// Valid real/intranet TLDs that can collide with English words, file extensions, or code properties;
+// accepted as URLs only when accompanied by www., a /path, :port, or a 2nd-level domain (e.g. .co.in)
+private let contextualTLDs: Set<String> = [
+    "so", "sh", "rs", "md", "to", "be", "in", "it", "is", "id", "at", "do", "no", "us",
+    "by", "as", "am", "pl", "ml", "pm", "la", "gl", "st", "ee", "land", "build",
+    "top", "pro", "info", "name", "site", "online", "store", "shop", "tech", "cloud",
+    "blog", "news", "wiki", "live", "work", "run", "page", "link", "docs", "tools",
+    "space", "club", "fun", "group", "team", "studio", "design", "agency", "digital",
+    "media", "network", "systems", "solutions", "services", "software", "email", "chat",
+    "social", "world", "today", "life", "zone", "one", "plus", "art",
+    "local", "internal", "lan", "corp", "home"
+]
+
+private let intranetTLDs: Set<String> = ["local", "internal", "lan", "corp", "home"]
+private let secondLevelDomainLabels: Set<String> = ["co", "com", "org", "net", "gov", "edu", "ac"]
+
+// Popular bare domains on contextual TLDs that users frequently type directly without www. or /path
+private let knownBareDomains: Set<String> = [
+    "notion.so", "ray.so", "youtu.be", "linux.do", "brew.sh", "bun.sh", "cursor.sh",
+    "deno.land", "docs.rs", "goo.gl", "linktr.ee", "neon.tech", "astro.build",
+    "carbon.now.sh", "amazon.in", "google.it", "google.be", "google.at", "google.pl", "google.no"
+]
+
+private func isValidIPv4(_ host: String) -> Bool {
+    let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+    guard parts.count == 4 else { return false }
+    for part in parts {
+        guard !part.isEmpty, part.count <= 3, part.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let val = Int(part), val >= 0 && val <= 255 else {
+            return false
+        }
+    }
+    return true
+}
+
+private func isValidDnsLabel(_ label: Substring) -> Bool {
+    guard !label.isEmpty, label.count <= 63 else { return false }
+    guard let first = label.first, let last = label.last else { return false }
+    guard first.isASCII && (first.isLetter || first.isNumber),
+          last.isASCII && (last.isLetter || last.isNumber) else {
+        return false
+    }
+    return label.allSatisfy { ch in
+        ch.isASCII && (ch.isLetter || ch.isNumber || ch == "-")
+    }
+}
+
+private func classifyUrlCandidate(_ text: String) -> String? {
+    // URLs without explicit scheme cannot contain whitespace
+    if text.rangeOfCharacter(from: .whitespacesAndNewlines) != nil {
+        return nil
+    }
+
+    // 1. Explicit scheme (https://, http://, chrome://, file://, etc.)
+    if text.range(of: #"^[a-zA-Z][a-zA-Z0-9+.-]*://\S+"#, options: .regularExpression) != nil {
+        return text
+    }
+    if text.range(of: #"^about:[a-zA-Z0-9_-]+$"#, options: [.regularExpression, .caseInsensitive]) != nil {
+        return text
+    }
+
+    // Bare email addresses (e.g. alice@gmail.com) should be searched, not opened as URLs
+    if text.contains("@") {
+        return nil
+    }
+
+    // Split authority (host[:port]) from optional path / query / fragment
+    let splitIdx = text.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" })
+    let authority = splitIdx.map { String(text[..<$0]) } ?? text
+    let hasPathOrQuery = (splitIdx != nil)
+    if authority.isEmpty { return nil }
+
+    // 2. Bracketed IPv6 literal, e.g. [::1]:8000/api
+    if authority.hasPrefix("[") {
+        if let closeBracket = authority.firstIndex(of: "]") {
+            let afterBracket = authority[authority.index(after: closeBracket)...]
+            if afterBracket.isEmpty {
+                return "http://" + text
+            }
+            if afterBracket.hasPrefix(":") {
+                let portStr = afterBracket.dropFirst()
+                if let port = Int(portStr), port >= 1 && port <= 65535 {
+                    return "http://" + text
+                }
+            }
+        }
+        return nil
+    }
+
+    // Extract optional :port
+    var host = authority
+    var portNumber: Int? = nil
+    if let colonIdx = authority.lastIndex(of: ":") {
+        let hostPart = String(authority[..<colonIdx])
+        let portPart = String(authority[authority.index(after: colonIdx)...])
+        // Multiple colons outside IPv6 or invalid port -> not a URL (e.g. std::vector, 12:30, foo:bar)
+        if hostPart.contains(":") { return nil }
+        guard !portPart.isEmpty, portPart.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let port = Int(portPart), port >= 1 && port <= 65535 else {
+            return nil
+        }
+        host = hostPart
+        portNumber = port
+    }
+
+    let lowerHost = host.lowercased()
+    if lowerHost.isEmpty || lowerHost.hasPrefix(".") || lowerHost.hasSuffix(".") || lowerHost.contains("..") {
+        return nil
+    }
+
+    // 3. localhost or valid IPv4
+    if lowerHost == "localhost" || isValidIPv4(lowerHost) {
+        return "http://" + text
+    }
+
+    // 4. Validate DNS labels
+    let labels = lowerHost.split(separator: ".", omittingEmptySubsequences: false)
+    guard labels.allSatisfy(isValidDnsLabel) else {
+        return nil
+    }
+
+    // Single-label intranet host only when explicit :port is provided (e.g. myserver:8080), never pure numbers
+    if labels.count == 1 {
+        if portNumber != nil, !labels[0].allSatisfy({ $0.isNumber }) {
+            return "http://" + text
+        }
+        return nil
+    }
+
+    let tld = String(labels.last!)
+    // TLD must be >= 2 ASCII letters (rejects versions like v1.2.3, decimals 3.14, single-letter a.b)
+    guard tld.count >= 2, tld.allSatisfy({ $0.isASCII && $0.isLetter }) else {
+        return nil
+    }
+
+    let isWww = (labels.first == "www" && labels.count >= 3)
+    let hasSecondLevelDomain = (labels.count >= 3 && secondLevelDomainLabels.contains(String(labels[labels.count - 2])))
+    let useHttp = intranetTLDs.contains(tld) || (portNumber != nil && portNumber != 443)
+    let scheme = useHttp ? "http://" : "https://"
+
+    // 5. High-confidence TLD or known bare domain
+    if strongBareTLDs.contains(tld) || knownBareDomains.contains(lowerHost) {
+        return scheme + text
+    }
+
+    // 6. Contextual TLD requires explicit URL context (www., /path, :port, or .co.xx style 2nd-level domain)
+    if contextualTLDs.contains(tld) && (isWww || hasPathOrQuery || portNumber != nil || hasSecondLevelDomain) {
+        return scheme + text
+    }
+
+    return nil
+}
+
 func resolveInput(_ raw: String, defaultEngineId: String) -> ResolvedTarget? {
     let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     if text.isEmpty { return nil }
-
-    if text.range(of: #"^[a-zA-Z][a-zA-Z0-9+.-]*://"#, options: .regularExpression) != nil {
-        return ResolvedTarget(url: text, title: text, isUrl: true, iconSymbol: "globe", badge: "网址", clipboardText: nil)
-    }
 
     if let regex = try? NSRegularExpression(pattern: #"^([a-zA-Z]{1,2})\s+(.+)$"#),
        let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
@@ -83,14 +242,16 @@ func resolveInput(_ raw: String, defaultEngineId: String) -> ResolvedTarget? {
         }
     }
 
-    if !text.contains(" ") {
-        let isLocal = text.range(of: #"^localhost(:\d+)?(/.*)?$"#, options: [.regularExpression, .caseInsensitive]) != nil
-        let isIp = text.range(of: #"^\d{1,3}(\.\d{1,3}){3}(:\d+)?(/.*)?$"#, options: .regularExpression) != nil
-        let isDomain = text.range(of: #"^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+(:\d+)?(/.*)?$"#, options: .regularExpression) != nil
-        if isLocal || isIp || isDomain {
-            let scheme = (isLocal || isIp) ? "http://" : "https://"
-            return ResolvedTarget(url: scheme + text, title: text, isUrl: true, iconSymbol: "globe", badge: "打开网址", clipboardText: nil)
-        }
+    if let resolvedUrl = classifyUrlCandidate(text) {
+        let hasExplicitScheme = text.range(of: #"^[a-zA-Z][a-zA-Z0-9+.-]*://"#, options: .regularExpression) != nil
+        return ResolvedTarget(
+            url: resolvedUrl,
+            title: text,
+            isUrl: true,
+            iconSymbol: "globe",
+            badge: hasExplicitScheme ? "网址" : "打开网址",
+            clipboardText: nil
+        )
     }
 
     let engine = defaultEngines.first(where: { $0.id == defaultEngineId }) ?? defaultEngines[0]
