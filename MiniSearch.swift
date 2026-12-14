@@ -354,8 +354,15 @@ final class ChromeHistoryStore {
     private let lock = NSLock()
     private var recentItems: [ChromeItem] = []
     private var bookmarks: [ChromeItem] = []
+    private var accessDenied: Bool = false
     private var lastRefreshDate: Date = .distantPast
     private var isRefreshing = false
+
+    func statusSummary() -> (recent: Int, bookmarks: Int, denied: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (recentItems.count, bookmarks.count, accessDenied)
+    }
 
     func refreshAsync(force: Bool = false, minInterval: TimeInterval = 6.0, onUpdated: (() -> Void)? = nil) {
         queue.async { [weak self] in
@@ -368,11 +375,12 @@ final class ChromeHistoryStore {
             self.lock.unlock()
             if shouldSkip { return }
 
-            let (loadedRecent, loadedBookmarks) = self.loadAllProfiles()
+            let (loadedRecent, loadedBookmarks, denied) = self.loadAllProfiles()
 
             self.lock.lock()
             self.recentItems = loadedRecent
             self.bookmarks = loadedBookmarks
+            self.accessDenied = denied
             self.lastRefreshDate = Date()
             self.isRefreshing = false
             self.lock.unlock()
@@ -479,72 +487,102 @@ final class ChromeHistoryStore {
         return result
     }
 
-    private func discoverChromeProfileDirs() -> [URL] {
-        let home = FileManager.default.homeDirectoryForCurrentUser
+    private func discoverChromeProfileDirs() -> ([URL], Bool) {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
         let chromeRoot = home.appendingPathComponent("Library/Application Support/Google/Chrome", isDirectory: true)
-        guard let children = try? FileManager.default.contentsOfDirectory(
-            at: chromeRoot,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return []
+        guard fm.fileExists(atPath: chromeRoot.path) else {
+            return ([], false)
         }
 
         var dirs: [URL] = []
-        for url in children {
-            let name = url.lastPathComponent
-            guard name == "Default" || name.hasPrefix("Profile ") else { continue }
-            var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
-                dirs.append(url)
+        var sawPermissionError = false
+        do {
+            let children = try fm.contentsOfDirectory(
+                at: chromeRoot,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            )
+            for url in children {
+                let name = url.lastPathComponent
+                guard name == "Default" || name.hasPrefix("Profile ") else { continue }
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                    dirs.append(url)
+                }
+            }
+        } catch {
+            sawPermissionError = true
+            // Fall back to probing standard profile names directly (can trigger macOS App Data consent)
+            for name in ["Default", "Profile 1", "Profile 2", "Profile 3"] {
+                let candidate = chromeRoot.appendingPathComponent(name, isDirectory: true)
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: candidate.path, isDirectory: &isDir), isDir.boolValue {
+                    dirs.append(candidate)
+                }
             }
         }
+
         // Prefer Default first
         dirs.sort { a, b in
             if a.lastPathComponent == "Default" { return true }
             if b.lastPathComponent == "Default" { return false }
             return a.lastPathComponent < b.lastPathComponent
         }
-        return dirs
+        return (dirs, sawPermissionError)
     }
 
-    private func loadAllProfiles() -> ([ChromeItem], [ChromeItem]) {
-        let profileDirs = discoverChromeProfileDirs()
+    private func loadAllProfiles() -> ([ChromeItem], [ChromeItem], Bool) {
+        let fm = FileManager.default
+        let (profileDirs, dirPermissionDenied) = discoverChromeProfileDirs()
         var visitsByCanonical: [String: ChromeItem] = [:]
         var searchesByTerm: [String: ChromeItem] = [:]
         var searchUrls = Set<String>()
         var bookmarksByCanonical: [String: ChromeItem] = [:]
+        var anyReadSucceeded = false
+        var anyReadFailed = dirPermissionDenied
 
         for dir in profileDirs {
             // 1. Read History SQLite via temporary copy so Chrome's write lock never blocks us
             let historySrc = dir.appendingPathComponent("History")
-            if FileManager.default.isReadableFile(atPath: historySrc.path) {
-                let (profileSearches, profileVisits, profileSearchUrls) = readHistorySQLite(at: historySrc)
-                for su in profileSearchUrls {
-                    searchUrls.insert(su)
-                }
-                for item in profileSearches {
-                    let key = item.title.lowercased()
-                    if let existing = searchesByTerm[key], existing.lastVisitTime >= item.lastVisitTime {
-                        continue
+            if fm.fileExists(atPath: historySrc.path) {
+                let (profileSearches, profileVisits, profileSearchUrls, ok) = readHistorySQLite(at: historySrc)
+                if ok {
+                    anyReadSucceeded = true
+                    for su in profileSearchUrls {
+                        searchUrls.insert(su)
                     }
-                    searchesByTerm[key] = item
-                }
-                for item in profileVisits {
-                    if let existing = visitsByCanonical[item.canonicalUrl], existing.lastVisitTime >= item.lastVisitTime {
-                        continue
+                    for item in profileSearches {
+                        let key = item.title.lowercased()
+                        if let existing = searchesByTerm[key], existing.lastVisitTime >= item.lastVisitTime {
+                            continue
+                        }
+                        searchesByTerm[key] = item
                     }
-                    visitsByCanonical[item.canonicalUrl] = item
+                    for item in profileVisits {
+                        if let existing = visitsByCanonical[item.canonicalUrl], existing.lastVisitTime >= item.lastVisitTime {
+                            continue
+                        }
+                        visitsByCanonical[item.canonicalUrl] = item
+                    }
+                } else {
+                    anyReadFailed = true
                 }
             }
 
             // 2. Read Bookmarks JSON
             let bookmarksSrc = dir.appendingPathComponent("Bookmarks")
-            if FileManager.default.isReadableFile(atPath: bookmarksSrc.path) {
-                for bm in readBookmarksJSON(at: bookmarksSrc) {
-                    if bookmarksByCanonical[bm.canonicalUrl] == nil {
-                        bookmarksByCanonical[bm.canonicalUrl] = bm
+            if fm.fileExists(atPath: bookmarksSrc.path) {
+                let (bms, ok) = readBookmarksJSON(at: bookmarksSrc)
+                if ok {
+                    anyReadSucceeded = true
+                    for bm in bms {
+                        if bookmarksByCanonical[bm.canonicalUrl] == nil {
+                            bookmarksByCanonical[bm.canonicalUrl] = bm
+                        }
                     }
+                } else {
+                    anyReadFailed = true
                 }
             }
         }
@@ -559,20 +597,21 @@ final class ChromeHistoryStore {
         combinedRecent.append(contentsOf: searchesByTerm.values)
         combinedRecent.sort { $0.lastVisitTime > $1.lastVisitTime }
 
-        return (Array(combinedRecent.prefix(3500)), Array(bookmarksByCanonical.values))
+        let denied = !anyReadSucceeded && anyReadFailed
+        return (Array(combinedRecent.prefix(3500)), Array(bookmarksByCanonical.values), denied)
     }
 
-    private func readHistorySQLite(at srcURL: URL) -> ([ChromeItem], [ChromeItem], Set<String>) {
+    private func readHistorySQLite(at srcURL: URL) -> ([ChromeItem], [ChromeItem], Set<String>, Bool) {
         let fm = FileManager.default
         let tempDir = fm.temporaryDirectory.appendingPathComponent("minisearch-chrome-\(UUID().uuidString)", isDirectory: true)
         guard (try? fm.createDirectory(at: tempDir, withIntermediateDirectories: true)) != nil else {
-            return ([], [], [])
+            return ([], [], [], false)
         }
         defer { try? fm.removeItem(at: tempDir) }
 
         let dstDB = tempDir.appendingPathComponent("History")
         guard (try? fm.copyItem(at: srcURL, to: dstDB)) != nil else {
-            return ([], [], [])
+            return ([], [], [], false)
         }
         // Copy WAL/SHM sidecars if Chrome uses WAL journal mode
         for suffix in ["-wal", "-shm"] {
@@ -586,7 +625,7 @@ final class ChromeHistoryStore {
         var db: OpaquePointer?
         guard sqlite3_open_v2(dstDB.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let handle = db else {
             if db != nil { sqlite3_close(db) }
-            return ([], [], [])
+            return ([], [], [], false)
         }
         defer { sqlite3_close(handle) }
 
@@ -667,14 +706,14 @@ final class ChromeHistoryStore {
         }
         sqlite3_finalize(stmt)
 
-        return (searches, visits, searchUrls)
+        return (searches, visits, searchUrls, true)
     }
 
-    private func readBookmarksJSON(at srcURL: URL) -> [ChromeItem] {
+    private func readBookmarksJSON(at srcURL: URL) -> ([ChromeItem], Bool) {
         guard let data = try? Data(contentsOf: srcURL),
               let rootObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let roots = rootObj["roots"] as? [String: Any] else {
-            return []
+            return ([], false)
         }
 
         var items: [ChromeItem] = []
@@ -709,7 +748,7 @@ final class ChromeHistoryStore {
                 walk(dict)
             }
         }
-        return items
+        return (items, true)
     }
 }
 
@@ -898,6 +937,8 @@ struct RowItem {
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldDelegate {
     private var statusItem: NSStatusItem!
+    private var chromeStatusMenuItem: NSMenuItem!
+    private var grantChromeMenuItem: NSMenuItem!
     private var panel: FloatingSearchPanel!
     private var visualView: NSVisualEffectView!
     private var searchField: NSTextField!
@@ -930,7 +971,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         setupStatusBar()
         setupPanel()
         registerGlobalHotKey()
-        chromeHistoryStore.refreshAsync(force: true)
+        chromeHistoryStore.refreshAsync(force: true) { [weak self] in
+            self?.updateChromeStatusMenu()
+        }
     }
 
     private func setupMainMenu() {
@@ -963,11 +1006,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
         menu.addItem(NSMenuItem.separator())
 
+        chromeStatusMenuItem = NSMenuItem(title: "Chrome 历史：同步中…", action: nil, keyEquivalent: "")
+        chromeStatusMenuItem.isEnabled = false
+        menu.addItem(chromeStatusMenuItem)
+
+        let syncItem = NSMenuItem(title: "立即刷新 Chrome 历史与书签", action: #selector(syncChromeHistoryNow), keyEquivalent: "")
+        syncItem.target = self
+        menu.addItem(syncItem)
+
+        grantChromeMenuItem = NSMenuItem(title: "授予 Chrome 历史读取权限…", action: #selector(openFullDiskAccessSettings), keyEquivalent: "")
+        grantChromeMenuItem.target = self
+        menu.addItem(grantChromeMenuItem)
+
+        menu.addItem(NSMenuItem.separator())
+
         let quitItem = NSMenuItem(title: "退出 MiniSearch", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
 
         statusItem.menu = menu
+    }
+
+    private func updateChromeStatusMenu() {
+        let info = chromeHistoryStore.statusSummary()
+        if info.denied {
+            chromeStatusMenuItem.title = "Chrome 历史：需要系统访问权限"
+            grantChromeMenuItem.isHidden = false
+        } else {
+            chromeStatusMenuItem.title = "Chrome 历史：\(info.recent) 条记录 · \(info.bookmarks) 个书签"
+            grantChromeMenuItem.isHidden = true
+        }
+    }
+
+    @objc private func syncChromeHistoryNow() {
+        chromeHistoryStore.refreshAsync(force: true) { [weak self] in
+            self?.updateChromeStatusMenu()
+            if self?.panel.isVisible == true {
+                self?.refreshRows()
+            }
+        }
+    }
+
+    @objc private func openFullDiskAccessSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     private func stylePillButton(_ btn: NSButton) {
@@ -1174,7 +1257,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         visualView.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
         refreshRows()
         chromeHistoryStore.refreshAsync(minInterval: 5.0) { [weak self] in
-            guard let self = self, self.panel.isVisible, self.selectedIndex <= 0 else { return }
+            guard let self = self else { return }
+            self.updateChromeStatusMenu()
+            guard self.panel.isVisible, self.selectedIndex <= 0 else { return }
             self.refreshRows()
         }
 
@@ -1290,6 +1375,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             }
         }
 
+        if chromeHistoryStore.statusSummary().denied && newRows.count < 7 && query.isEmpty {
+            newRows.append(RowItem(
+                title: "开启 Chrome 浏览与搜索记录同步",
+                subtitle: "点此打开系统设置 → 隐私与安全性 → 完全磁盘访问权限，勾选 MiniSearch",
+                badge: "去授权",
+                symbol: "lock.open",
+                url: "minisearch://grant-chrome-history",
+                rawInput: "",
+                isUrl: false,
+                clipboardText: nil
+            ))
+        }
+
         rows = newRows
         selectedIndex = rows.isEmpty ? -1 : 0
         rebuildListUI()
@@ -1352,6 +1450,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
 
         guard let target = item else { return }
+        if target.url == "minisearch://grant-chrome-history" {
+            hidePanel()
+            openFullDiskAccessSettings()
+            return
+        }
         if let clip = target.clipboardText, !clip.isEmpty {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(clip, forType: .string)
