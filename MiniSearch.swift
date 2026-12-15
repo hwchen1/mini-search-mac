@@ -28,7 +28,8 @@ let prefixEngines: [String: SearchEngine] = [
     "bi": SearchEngine(id: "bilibili", label: "B站", template: "https://search.bilibili.com/all?keyword=%s"),
     "gh": SearchEngine(id: "github", label: "GitHub", template: "https://github.com/search?q=%s"),
     "zh": SearchEngine(id: "zhihu", label: "知乎", template: "https://www.zhihu.com/search?type=content&q=%s"),
-    "yt": SearchEngine(id: "youtube", label: "YouTube", template: "https://www.youtube.com/results?search_query=%s")
+    "yt": SearchEngine(id: "youtube", label: "YouTube", template: "https://www.youtube.com/results?search_query=%s"),
+    "x": SearchEngine(id: "x", label: "X", template: "https://x.com/search?q=%s&src=typed_query")
 ]
 
 // Official Google Logo Green (#34A853)
@@ -1134,7 +1135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         listStack.spacing = 2
         listStack.translatesAutoresizingMaskIntoConstraints = false
 
-        footerLabel = NSTextField(labelWithString: "↵ 新窗口   ⌘↵ 极简窗   ·   G Gemini  ·  ds DeepSeek  ·  g Google  ·  b 百度  ·  gh GitHub")
+        footerLabel = NSTextField(labelWithString: "↵ 新窗口   ⌘↵ 极简窗   ·   G Gemini  ·  ds DeepSeek  ·  g Google  ·  b 百度  ·  x X  ·  gh GitHub")
         footerLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .regular)
         footerLabel.textColor = .tertiaryLabelColor
         footerLabel.translatesAutoresizingMaskIntoConstraints = false

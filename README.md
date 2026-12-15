@@ -17,7 +17,7 @@
   - 自动识别域名 / `https://` / `localhost:端口` / `chrome://` 并直达
   - **大写 `G ` + 问题**：直达 Gemini 提问（配合 [Mini Search - Gemini Helper](https://github.com/hwchen1/mini-search-gemini-helper) 自动填入并发送；同时自动复制到剪贴板兜底）
   - **`ds ` + 问题**：直达 DeepSeek 对话（同样支持自动填入并发送 + 剪贴板兜底）
-  - **小写 `g `**：Google 搜索 ｜ **`b `**：百度 ｜ **`gh `**：GitHub ｜ **`bi `**：B 站 ｜ **`zh `**：知乎 ｜ **`yt `**：YouTube
+  - **小写 `g `**：Google 搜索 ｜ **`b `**：百度 ｜ **`x `**：X (Twitter) ｜ **`gh `**：GitHub ｜ **`bi `**：B 站 ｜ **`zh `**：知乎 ｜ **`yt `**：YouTube
 - **同步 Chrome 浏览历史、搜索记录与书签**：直接只读解析 Chrome 全量 Profile 的 `History`（访问网页 + 搜索词）与 `Bookmarks`，打开即展示最近访问与搜索，输入支持多关键词按频次与时间综合联想（如 macOS 提示访问其他 App 数据，点「允许」或在系统设置「完全磁盘访问权限」勾选 MiniSearch 即可）。
 - **智能网址 / 搜索识别**：严格区分真域名 / 严格 IPv4 & IPv6 / `localhost` 与文件名（`node.js`、`README.md`）、版本号（`v1.2.3`）、代码属性（`console.log`），不再逢点即误判为网址。
 - **轻量常驻菜单栏**：不占 Dock，支持查看 Chrome 历史同步状态、默认搜索引擎切换（Google / 百度 / Bing / DDG）以及 `⌘C`/`⌘V`/`⌘A`。
