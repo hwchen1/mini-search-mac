@@ -320,6 +320,7 @@ final class HistoryStore {
 // MARK: - Chrome History & Bookmarks Reader
 
 enum ChromeItemKind {
+    case openTab
     case visit
     case search
     case bookmark
@@ -332,9 +333,19 @@ struct ChromeItem {
     let host: String
     let searchBlob: String
     let kind: ChromeItemKind
+    let isHidden: Bool
     let visitCount: Int
     let typedCount: Int
     let lastVisitTime: Int64 // WebKit microseconds since 1601-01-01 UTC
+}
+
+private func buildSearchBlob(title: String, url: String) -> String {
+    let lowerTitle = title.lowercased()
+    let lowerUrl = url.lowercased()
+    if let decoded = url.removingPercentEncoding?.lowercased(), decoded != lowerUrl {
+        return "\(lowerTitle) \(lowerUrl) \(decoded)"
+    }
+    return "\(lowerTitle) \(lowerUrl)"
 }
 
 func canonicalizeUrl(_ raw: String) -> String {
@@ -353,35 +364,60 @@ private func extractHost(_ rawUrl: String) -> String {
 final class ChromeHistoryStore {
     private let queue = DispatchQueue(label: "com.local.minisearch.chrome-history", qos: .userInitiated)
     private let lock = NSLock()
+    private var openTabs: [ChromeItem] = []
     private var recentItems: [ChromeItem] = []
     private var bookmarks: [ChromeItem] = []
     private var accessDenied: Bool = false
     private var lastRefreshDate: Date = .distantPast
+    private var lastHistoryFingerprint: String = ""
     private var isRefreshing = false
 
-    func statusSummary() -> (recent: Int, bookmarks: Int, denied: Bool) {
+    func statusSummary() -> (recent: Int, bookmarks: Int, openTabs: Int, denied: Bool) {
         lock.lock()
         defer { lock.unlock() }
-        return (recentItems.count, bookmarks.count, accessDenied)
+        return (recentItems.count, bookmarks.count, openTabs.count, accessDenied)
     }
 
-    func refreshAsync(force: Bool = false, minInterval: TimeInterval = 6.0, onUpdated: (() -> Void)? = nil) {
+    func refreshAsync(force: Bool = false, minInterval: TimeInterval = 1.5, onUpdated: (() -> Void)? = nil) {
         queue.async { [weak self] in
             guard let self = self else { return }
             self.lock.lock()
-            let shouldSkip = self.isRefreshing || (!force && Date().timeIntervalSince(self.lastRefreshDate) < minInterval)
+            let now = Date()
+            let shouldSkip = self.isRefreshing || (!force && now.timeIntervalSince(self.lastRefreshDate) < minInterval)
+            let prevFingerprint = self.lastHistoryFingerprint
             if !shouldSkip {
                 self.isRefreshing = true
             }
             self.lock.unlock()
             if shouldSkip { return }
 
-            let (loadedRecent, loadedBookmarks, denied) = self.loadAllProfiles()
+            // Always fetch currently open Chrome tabs (instant even before Chrome flushes History SQLite)
+            let loadedOpenTabs = self.loadOpenChromeTabs()
+
+            let currentFingerprint = self.computeHistoryFingerprint()
+            let shouldReloadDisk = force || currentFingerprint.isEmpty || currentFingerprint != prevFingerprint
+
+            var loadedRecent: [ChromeItem]? = nil
+            var loadedBookmarks: [ChromeItem]? = nil
+            var loadedDenied: Bool? = nil
+
+            if shouldReloadDisk {
+                let (r, b, d) = self.loadAllProfiles()
+                loadedRecent = r
+                loadedBookmarks = b
+                loadedDenied = d
+            }
 
             self.lock.lock()
-            self.recentItems = loadedRecent
-            self.bookmarks = loadedBookmarks
-            self.accessDenied = denied
+            self.openTabs = loadedOpenTabs
+            if let r = loadedRecent, let b = loadedBookmarks, let d = loadedDenied {
+                self.recentItems = r
+                self.bookmarks = b
+                self.accessDenied = d
+                if !currentFingerprint.isEmpty {
+                    self.lastHistoryFingerprint = currentFingerprint
+                }
+            }
             self.lastRefreshDate = Date()
             self.isRefreshing = false
             self.lock.unlock()
@@ -394,15 +430,117 @@ final class ChromeHistoryStore {
         }
     }
 
+    private func computeHistoryFingerprint() -> String {
+        let fm = FileManager.default
+        let (profileDirs, _) = discoverChromeProfileDirs()
+        var parts: [String] = []
+        for dir in profileDirs {
+            for name in ["History", "History-wal", "History-journal", "Bookmarks"] {
+                let p = dir.appendingPathComponent(name).path
+                if let attrs = try? fm.attributesOfItem(atPath: p) {
+                    let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+                    let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                    parts.append("\(dir.lastPathComponent)/\(name):\(Int64(mtime)):\(size)")
+                }
+            }
+        }
+        return parts.joined(separator: "|")
+    }
+
+    private func loadOpenChromeTabs() -> [ChromeItem] {
+        guard !NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").isEmpty else {
+            return []
+        }
+        let script = """
+        tell application "Google Chrome"
+          set outLines to {}
+          repeat with w in windows
+            repeat with t in tabs of w
+              set u to URL of t
+              set tt to title of t
+              set end of outLines to (u & "\t" & tt)
+            end repeat
+          end repeat
+          set AppleScript's text item delimiters to "\n"
+          return outLines as text
+        end tell
+        """
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        proc.arguments = ["-e", script]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+        } catch {
+            return []
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0, let output = String(data: data, encoding: .utf8), !output.isEmpty else {
+            return []
+        }
+
+        let nowWebKitUs = Int64((Date().timeIntervalSince1970 + 11644473600.0) * 1_000_000.0)
+        var items: [ChromeItem] = []
+        var seen = Set<String>()
+        for line in output.split(separator: "\n") {
+            let parts = line.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
+            guard !parts.isEmpty else { continue }
+            let url = String(parts[0]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard url.hasPrefix("http://") || url.hasPrefix("https://") else { continue }
+            let canonical = canonicalizeUrl(url)
+            if seen.contains(canonical) { continue }
+            seen.insert(canonical)
+            let rawTitle = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            let host = extractHost(url)
+            let displayTitle = rawTitle.isEmpty ? (host.isEmpty ? url : host) : rawTitle
+            items.append(ChromeItem(
+                title: displayTitle,
+                url: url,
+                canonicalUrl: canonical,
+                host: host,
+                searchBlob: buildSearchBlob(title: displayTitle, url: url),
+                kind: .openTab,
+                isHidden: false,
+                visitCount: 5,
+                typedCount: 1,
+                lastVisitTime: nowWebKitUs
+            ))
+        }
+        return items
+    }
+
     func search(_ query: String, limit: Int = 7) -> [ChromeItem] {
         lock.lock()
+        let currentOpenTabs = openTabs
         let currentRecent = recentItems
         let currentBookmarks = bookmarks
         lock.unlock()
 
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if trimmed.isEmpty {
-            return Array(currentRecent.prefix(limit))
+            // Merge visible recent history + live open tabs
+            var combined: [ChromeItem] = []
+            var seen = Set<String>()
+            for item in currentRecent where !item.isHidden {
+                if item.kind != .search {
+                    if seen.contains(item.canonicalUrl) { continue }
+                    seen.insert(item.canonicalUrl)
+                }
+                combined.append(item)
+                if combined.count >= limit { break }
+            }
+            if combined.count < limit {
+                for tab in currentOpenTabs {
+                    if seen.contains(tab.canonicalUrl) { continue }
+                    seen.insert(tab.canonicalUrl)
+                    combined.append(tab)
+                    if combined.count >= limit { break }
+                }
+            }
+            return combined
         }
 
         let tokens = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
@@ -436,10 +574,12 @@ final class ChromeHistoryStore {
             }
 
             switch item.kind {
+            case .openTab:
+                score += 75
             case .bookmark:
                 score += 55
             case .visit:
-                score += 20
+                score += item.isHidden ? 5 : 20
             case .search:
                 score += 15
             }
@@ -461,6 +601,7 @@ final class ChromeHistoryStore {
             scored.append((item, score))
         }
 
+        for item in currentOpenTabs { evaluate(item) }
         for item in currentBookmarks { evaluate(item) }
         for item in currentRecent { evaluate(item) }
 
@@ -505,17 +646,19 @@ final class ChromeHistoryStore {
                 options: [.skipsHiddenFiles]
             )
             for url in children {
-                let name = url.lastPathComponent
-                guard name == "Default" || name.hasPrefix("Profile ") else { continue }
                 var isDir: ObjCBool = false
                 if fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
-                    dirs.append(url)
+                    let hasHistory = fm.fileExists(atPath: url.appendingPathComponent("History").path)
+                    let hasBookmarks = fm.fileExists(atPath: url.appendingPathComponent("Bookmarks").path)
+                    if hasHistory || hasBookmarks {
+                        dirs.append(url)
+                    }
                 }
             }
         } catch {
             sawPermissionError = true
             // Fall back to probing standard profile names directly (can trigger macOS App Data consent)
-            for name in ["Default", "Profile 1", "Profile 2", "Profile 3"] {
+            for name in ["Default", "Profile 1", "Profile 2", "Profile 3", "Profile 4", "Profile 5"] {
                 let candidate = chromeRoot.appendingPathComponent(name, isDirectory: true)
                 var isDir: ObjCBool = false
                 if fm.fileExists(atPath: candidate.path, isDirectory: &isDir), isDir.boolValue {
@@ -599,7 +742,7 @@ final class ChromeHistoryStore {
         combinedRecent.sort { $0.lastVisitTime > $1.lastVisitTime }
 
         let denied = !anyReadSucceeded && anyReadFailed
-        return (Array(combinedRecent.prefix(3500)), Array(bookmarksByCanonical.values), denied)
+        return (Array(combinedRecent.prefix(30000)), Array(bookmarksByCanonical.values), denied)
     }
 
     private func readHistorySQLite(at srcURL: URL) -> ([ChromeItem], [ChromeItem], Set<String>, Bool) {
@@ -614,8 +757,8 @@ final class ChromeHistoryStore {
         guard (try? fm.copyItem(at: srcURL, to: dstDB)) != nil else {
             return ([], [], [], false)
         }
-        // Copy WAL/SHM sidecars if Chrome uses WAL journal mode
-        for suffix in ["-wal", "-shm"] {
+        // Copy WAL/SHM/Journal sidecars so recent unflushed Chrome writes are included
+        for suffix in ["-wal", "-shm", "-journal"] {
             let sidecarSrc = URL(fileURLWithPath: srcURL.path + suffix)
             let sidecarDst = URL(fileURLWithPath: dstDB.path + suffix)
             if fm.fileExists(atPath: sidecarSrc.path) {
@@ -624,7 +767,13 @@ final class ChromeHistoryStore {
         }
 
         var db: OpaquePointer?
-        guard sqlite3_open_v2(dstDB.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let handle = db else {
+        // Open temp copy READWRITE first so SQLite can replay copied WAL/journal cleanly without touching Chrome's real DB
+        var openRC = sqlite3_open_v2(dstDB.path, &db, SQLITE_OPEN_READWRITE, nil)
+        if openRC != SQLITE_OK {
+            if db != nil { sqlite3_close(db); db = nil }
+            openRC = sqlite3_open_v2(dstDB.path, &db, SQLITE_OPEN_READONLY, nil)
+        }
+        guard openRC == SQLITE_OK, let handle = db else {
             if db != nil { sqlite3_close(db) }
             return ([], [], [], false)
         }
@@ -641,7 +790,7 @@ final class ChromeHistoryStore {
             JOIN urls u ON k.url_id = u.id
             WHERE k.term IS NOT NULL AND length(trim(k.term)) > 0
             ORDER BY u.last_visit_time DESC
-            LIMIT 800
+            LIMIT 3000
             """
         var stmt: OpaquePointer?
         if sqlite3_prepare_v2(handle, searchSQL, -1, &stmt, nil) == SQLITE_OK {
@@ -663,6 +812,7 @@ final class ChromeHistoryStore {
                     host: host,
                     searchBlob: "\(term.lowercased()) \(host)",
                     kind: .search,
+                    isHidden: false,
                     visitCount: visitCount,
                     typedCount: 1,
                     lastVisitTime: lastVisit
@@ -671,13 +821,13 @@ final class ChromeHistoryStore {
         }
         sqlite3_finalize(stmt)
 
-        // Query 2: Visited webpages from urls
+        // Query 2: All visited webpages from urls (including hidden redirects for searchability)
         let visitsSQL = """
-            SELECT url, title, visit_count, typed_count, last_visit_time
+            SELECT url, title, visit_count, typed_count, last_visit_time, hidden
             FROM urls
-            WHERE hidden = 0 AND (url LIKE 'http://%' OR url LIKE 'https://%')
+            WHERE url LIKE 'http://%' OR url LIKE 'https://%'
             ORDER BY last_visit_time DESC
-            LIMIT 4000
+            LIMIT 30000
             """
         stmt = nil
         if sqlite3_prepare_v2(handle, visitsSQL, -1, &stmt, nil) == SQLITE_OK {
@@ -689,6 +839,7 @@ final class ChromeHistoryStore {
                 let visitCount = Int(sqlite3_column_int(stmt, 2))
                 let typedCount = Int(sqlite3_column_int(stmt, 3))
                 let lastVisit = sqlite3_column_int64(stmt, 4)
+                let isHidden = sqlite3_column_int(stmt, 5) != 0
                 let canonical = canonicalizeUrl(url)
                 let host = extractHost(url)
                 let displayTitle = title.isEmpty ? (host.isEmpty ? url : host) : title
@@ -697,8 +848,9 @@ final class ChromeHistoryStore {
                     url: url,
                     canonicalUrl: canonical,
                     host: host,
-                    searchBlob: "\(displayTitle.lowercased()) \(url.lowercased())",
+                    searchBlob: buildSearchBlob(title: displayTitle, url: url),
                     kind: .visit,
+                    isHidden: isHidden,
                     visitCount: visitCount,
                     typedCount: typedCount,
                     lastVisitTime: lastVisit
@@ -731,8 +883,9 @@ final class ChromeHistoryStore {
                     url: url,
                     canonicalUrl: canonicalizeUrl(url),
                     host: host,
-                    searchBlob: "\(title.lowercased()) \(url.lowercased())",
+                    searchBlob: buildSearchBlob(title: title, url: url),
                     kind: .bookmark,
+                    isHidden: false,
                     visitCount: 1,
                     typedCount: 1,
                     lastVisitTime: 0
@@ -1031,10 +1184,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private func updateChromeStatusMenu() {
         let info = chromeHistoryStore.statusSummary()
         if info.denied {
-            chromeStatusMenuItem.title = "Chrome 历史：需要系统访问权限"
+            chromeStatusMenuItem.title = "Chrome 历史：需要重新授权（已打开 \(info.openTabs) 页）"
             grantChromeMenuItem.isHidden = false
         } else {
-            chromeStatusMenuItem.title = "Chrome 历史：\(info.recent) 条记录 · \(info.bookmarks) 个书签"
+            chromeStatusMenuItem.title = "Chrome：\(info.recent) 条历史 · \(info.bookmarks) 书签 · \(info.openTabs) 已打开"
             grantChromeMenuItem.isHidden = true
         }
     }
@@ -1257,7 +1410,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         modeButton.title = useAppWindowMode ? "极简窗" : "新窗口"
         visualView.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
         refreshRows()
-        chromeHistoryStore.refreshAsync(minInterval: 5.0) { [weak self] in
+        chromeHistoryStore.refreshAsync(minInterval: 1.5) { [weak self] in
             guard let self = self else { return }
             self.updateChromeStatusMenu()
             guard self.panel.isVisible, self.selectedIndex <= 0 else { return }
@@ -1348,6 +1501,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 let symbol: String
                 let isUrlItem: Bool
                 switch item.kind {
+                case .openTab:
+                    badge = "已打开"
+                    symbol = "macwindow"
+                    isUrlItem = true
                 case .bookmark:
                     badge = "书签"
                     symbol = "star.fill"
@@ -1376,10 +1533,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             }
         }
 
-        if chromeHistoryStore.statusSummary().denied && newRows.count < 7 && query.isEmpty {
+        if chromeHistoryStore.statusSummary().denied && newRows.count < 7 {
             newRows.append(RowItem(
-                title: "开启 Chrome 浏览与搜索记录同步",
-                subtitle: "点此打开系统设置 → 隐私与安全性 → 完全磁盘访问权限，勾选 MiniSearch",
+                title: "需重新授权读取 Chrome 完整历史（更新 App 后需重勾一次）",
+                subtitle: "点此打开系统设置 → 完全磁盘访问权限，将 MiniSearch 关掉再重新打开",
                 badge: "去授权",
                 symbol: "lock.open",
                 url: "minisearch://grant-chrome-history",
