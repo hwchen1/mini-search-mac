@@ -331,6 +331,8 @@ struct ChromeItem {
     let url: String
     let canonicalUrl: String
     let host: String
+    let folderPath: String
+    let folderLabel: String
     let searchBlob: String
     let kind: ChromeItemKind
     let isHidden: Bool
@@ -339,13 +341,15 @@ struct ChromeItem {
     let lastVisitTime: Int64 // WebKit microseconds since 1601-01-01 UTC
 }
 
-private func buildSearchBlob(title: String, url: String) -> String {
+private func buildSearchBlob(title: String, url: String, extra: String = "") -> String {
     let lowerTitle = title.lowercased()
     let lowerUrl = url.lowercased()
+    let lowerExtra = extra.lowercased()
+    let prefix = lowerExtra.isEmpty ? lowerTitle : "\(lowerTitle) \(lowerExtra)"
     if let decoded = url.removingPercentEncoding?.lowercased(), decoded != lowerUrl {
-        return "\(lowerTitle) \(lowerUrl) \(decoded)"
+        return "\(prefix) \(lowerUrl) \(decoded)"
     }
-    return "\(lowerTitle) \(lowerUrl)"
+    return "\(prefix) \(lowerUrl)"
 }
 
 func canonicalizeUrl(_ raw: String) -> String {
@@ -501,6 +505,8 @@ final class ChromeHistoryStore {
                 url: url,
                 canonicalUrl: canonical,
                 host: host,
+                folderPath: "",
+                folderLabel: "",
                 searchBlob: buildSearchBlob(title: displayTitle, url: url),
                 kind: .openTab,
                 isHidden: false,
@@ -559,25 +565,29 @@ final class ChromeHistoryStore {
             }
             var score = 0
             let lowerTitle = item.title.lowercased()
+            let lowerFolder = item.folderPath.lowercased()
             if item.host == trimmed || lowerTitle == trimmed {
                 score += 180
             } else if item.host.hasPrefix(trimmed) {
                 score += 130
             } else if lowerTitle.hasPrefix(trimmed) {
                 score += 110
+            } else if !lowerFolder.isEmpty && (item.folderLabel.lowercased() == trimmed || lowerFolder.contains(trimmed)) {
+                score += 120
             } else if item.host.contains(trimmed) {
                 score += 75
             } else if lowerTitle.contains(trimmed) {
                 score += 55
-            } else if let firstTok = tokens.first, (item.host.hasPrefix(firstTok) || lowerTitle.hasPrefix(firstTok)) {
+            } else if let firstTok = tokens.first, (item.host.hasPrefix(firstTok) || lowerTitle.hasPrefix(firstTok) || lowerFolder.contains(firstTok)) {
                 score += 45
             }
 
             switch item.kind {
-            case .openTab:
-                score += 75
             case .bookmark:
-                score += 55
+                // Prioritize Chrome bookmarks & bookmark-folder webpages decisively over regular history
+                score += item.folderLabel.isEmpty ? 220 : 245
+            case .openTab:
+                score += 135
             case .visit:
                 score += item.isHidden ? 5 : 20
             case .search:
@@ -731,6 +741,30 @@ final class ChromeHistoryStore {
             }
         }
 
+        // Enrich bookmarks with real Chrome visit frequency & recency so popular folder pages rank highest
+        var enrichedBookmarks: [ChromeItem] = []
+        enrichedBookmarks.reserveCapacity(bookmarksByCanonical.count)
+        for bm in bookmarksByCanonical.values {
+            if let v = visitsByCanonical[bm.canonicalUrl] {
+                enrichedBookmarks.append(ChromeItem(
+                    title: bm.title,
+                    url: bm.url,
+                    canonicalUrl: bm.canonicalUrl,
+                    host: bm.host,
+                    folderPath: bm.folderPath,
+                    folderLabel: bm.folderLabel,
+                    searchBlob: bm.searchBlob,
+                    kind: .bookmark,
+                    isHidden: false,
+                    visitCount: max(bm.visitCount, v.visitCount),
+                    typedCount: max(bm.typedCount, v.typedCount),
+                    lastVisitTime: v.lastVisitTime
+                ))
+            } else {
+                enrichedBookmarks.append(bm)
+            }
+        }
+
         // Combine visits (excluding raw search-engine result URLs already covered by clean search terms) + searches
         var combinedRecent: [ChromeItem] = []
         combinedRecent.reserveCapacity(visitsByCanonical.count + searchesByTerm.count)
@@ -742,7 +776,7 @@ final class ChromeHistoryStore {
         combinedRecent.sort { $0.lastVisitTime > $1.lastVisitTime }
 
         let denied = !anyReadSucceeded && anyReadFailed
-        return (Array(combinedRecent.prefix(30000)), Array(bookmarksByCanonical.values), denied)
+        return (Array(combinedRecent.prefix(30000)), enrichedBookmarks, denied)
     }
 
     private func readHistorySQLite(at srcURL: URL) -> ([ChromeItem], [ChromeItem], Set<String>, Bool) {
@@ -810,6 +844,8 @@ final class ChromeHistoryStore {
                     url: url,
                     canonicalUrl: canonical,
                     host: host,
+                    folderPath: "",
+                    folderLabel: "",
                     searchBlob: "\(term.lowercased()) \(host)",
                     kind: .search,
                     isHidden: false,
@@ -848,6 +884,8 @@ final class ChromeHistoryStore {
                     url: url,
                     canonicalUrl: canonical,
                     host: host,
+                    folderPath: "",
+                    folderLabel: "",
                     searchBlob: buildSearchBlob(title: displayTitle, url: url),
                     kind: .visit,
                     isHidden: isHidden,
@@ -870,7 +908,7 @@ final class ChromeHistoryStore {
         }
 
         var items: [ChromeItem] = []
-        func walk(_ node: [String: Any]) {
+        func walk(_ node: [String: Any], folderStack: [String], isRootContainer: Bool) {
             let type = node["type"] as? String ?? ""
             if type == "url",
                let url = node["url"] as? String,
@@ -878,12 +916,16 @@ final class ChromeHistoryStore {
                 let rawName = (node["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let host = extractHost(url)
                 let title = rawName.isEmpty ? (host.isEmpty ? url : host) : rawName
+                let folderPath = folderStack.joined(separator: " / ")
+                let folderLabel = folderStack.last ?? ""
                 items.append(ChromeItem(
                     title: title,
                     url: url,
                     canonicalUrl: canonicalizeUrl(url),
                     host: host,
-                    searchBlob: buildSearchBlob(title: title, url: url),
+                    folderPath: folderPath,
+                    folderLabel: folderLabel,
+                    searchBlob: buildSearchBlob(title: title, url: url, extra: folderPath),
                     kind: .bookmark,
                     isHidden: false,
                     visitCount: 1,
@@ -891,15 +933,22 @@ final class ChromeHistoryStore {
                     lastVisitTime: 0
                 ))
             } else if let children = node["children"] as? [[String: Any]] {
+                var nextStack = folderStack
+                if !isRootContainer {
+                    let folderName = (node["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !folderName.isEmpty {
+                        nextStack.append(folderName)
+                    }
+                }
                 for child in children {
-                    walk(child)
+                    walk(child, folderStack: nextStack, isRootContainer: false)
                 }
             }
         }
 
         for (_, value) in roots {
             if let dict = value as? [String: Any] {
-                walk(dict)
+                walk(dict, folderStack: [], isRootContainer: true)
             }
         }
         return (items, true)
@@ -1459,77 +1508,107 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             seenCanonicalUrls.insert(canonicalizeUrl(resolved.url))
         }
 
-        // 1. MiniSearch local history (cap to 3 when empty so Chrome's recent visits & searches also appear immediately)
-        let localLimit = query.isEmpty ? 3 : 4
-        let hist = historyStore.search(query)
-        var localAdded = 0
-        for h in hist {
-            let canon = canonicalizeUrl(h.url)
-            if seenCanonicalUrls.contains(canon) { continue }
-            seenCanonicalUrls.insert(canon)
-            if !h.isUrl {
-                seenSearchTitles.insert(h.input.lowercased())
+        func appendChromeItem(_ item: ChromeItem) {
+            if newRows.count >= 7 { return }
+            if item.kind == .search {
+                let termKey = item.title.lowercased()
+                if seenSearchTitles.contains(termKey) { return }
+                seenSearchTitles.insert(termKey)
+            } else {
+                if seenCanonicalUrls.contains(item.canonicalUrl) { return }
+                seenCanonicalUrls.insert(item.canonicalUrl)
             }
+
+            let badge: String
+            let symbol: String
+            let isUrlItem: Bool
+            switch item.kind {
+            case .openTab:
+                badge = "已打开"
+                symbol = "macwindow"
+                isUrlItem = true
+            case .bookmark:
+                if item.folderLabel.isEmpty {
+                    badge = "书签"
+                } else {
+                    let shortFolder = item.folderLabel.count > 10
+                        ? String(item.folderLabel.prefix(10)) + "…"
+                        : item.folderLabel
+                    badge = "📁 \(shortFolder)"
+                }
+                symbol = "star.fill"
+                isUrlItem = true
+            case .visit:
+                badge = "Chrome"
+                symbol = "globe"
+                isUrlItem = true
+            case .search:
+                badge = "Chrome 搜索"
+                symbol = "magnifyingglass"
+                isUrlItem = false
+            }
+
             newRows.append(RowItem(
-                title: h.input,
-                subtitle: h.url,
-                badge: "历史",
-                symbol: h.isUrl ? "globe" : "clock",
-                url: h.url,
-                rawInput: h.input,
-                isUrl: h.isUrl,
+                title: item.title,
+                subtitle: item.url,
+                badge: badge,
+                symbol: symbol,
+                url: item.url,
+                rawInput: item.title,
+                isUrl: isUrlItem,
                 clipboardText: nil
             ))
-            localAdded += 1
-            if localAdded >= localLimit || newRows.count >= 7 { break }
         }
 
-        // 2. Chrome Bookmarks, Visited Pages & Search History
-        if newRows.count < 7 {
-            let chromeMatches = chromeHistoryStore.search(query, limit: 12)
-            for item in chromeMatches {
-                if item.kind == .search {
-                    let termKey = item.title.lowercased()
-                    if seenSearchTitles.contains(termKey) { continue }
-                    seenSearchTitles.insert(termKey)
-                } else {
-                    if seenCanonicalUrls.contains(item.canonicalUrl) { continue }
-                    seenCanonicalUrls.insert(item.canonicalUrl)
+        func appendLocalHistory(_ limit: Int) {
+            let hist = historyStore.search(query)
+            var localAdded = 0
+            for h in hist {
+                if localAdded >= limit || newRows.count >= 7 { break }
+                let canon = canonicalizeUrl(h.url)
+                if seenCanonicalUrls.contains(canon) { continue }
+                seenCanonicalUrls.insert(canon)
+                if !h.isUrl {
+                    seenSearchTitles.insert(h.input.lowercased())
                 }
-
-                let badge: String
-                let symbol: String
-                let isUrlItem: Bool
-                switch item.kind {
-                case .openTab:
-                    badge = "已打开"
-                    symbol = "macwindow"
-                    isUrlItem = true
-                case .bookmark:
-                    badge = "书签"
-                    symbol = "star.fill"
-                    isUrlItem = true
-                case .visit:
-                    badge = "Chrome"
-                    symbol = "globe"
-                    isUrlItem = true
-                case .search:
-                    badge = "Chrome 搜索"
-                    symbol = "magnifyingglass"
-                    isUrlItem = false
-                }
-
                 newRows.append(RowItem(
-                    title: item.title,
-                    subtitle: item.url,
-                    badge: badge,
-                    symbol: symbol,
-                    url: item.url,
-                    rawInput: item.title,
-                    isUrl: isUrlItem,
+                    title: h.input,
+                    subtitle: h.url,
+                    badge: "历史",
+                    symbol: h.isUrl ? "globe" : "clock",
+                    url: h.url,
+                    rawInput: h.input,
+                    isUrl: h.isUrl,
                     clipboardText: nil
                 ))
+                localAdded += 1
+            }
+        }
+
+        if query.isEmpty {
+            // Empty query: show MiniSearch recent + Chrome recent visits & open tabs
+            appendLocalHistory(3)
+            let chromeRecent = chromeHistoryStore.search("", limit: 10)
+            for item in chromeRecent {
+                appendChromeItem(item)
                 if newRows.count >= 7 { break }
+            }
+        } else {
+            // Non-empty query: prioritize Chrome Bookmarks & Bookmark Folders + Open Tabs FIRST,
+            // then local MiniSearch history, then ordinary Chrome history & searches!
+            let chromeMatches = chromeHistoryStore.search(query, limit: 16)
+            for item in chromeMatches where item.kind == .bookmark || item.kind == .openTab {
+                appendChromeItem(item)
+                if newRows.count >= 7 { break }
+            }
+            if newRows.count < 7 {
+                appendLocalHistory(2)
+            }
+            if newRows.count < 7 {
+                for item in chromeMatches where item.kind != .bookmark && item.kind != .openTab {
+                    appendChromeItem(item)
+                    if newRows.count >= 7 { break }
+                }
             }
         }
 
