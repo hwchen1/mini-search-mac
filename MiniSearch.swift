@@ -40,6 +40,7 @@ struct ResolvedTarget {
     let url: String
     let title: String
     let isUrl: Bool
+    let isPrefixCommand: Bool
     let iconSymbol: String
     let badge: String
     let clipboardText: String?
@@ -237,6 +238,7 @@ func resolveInput(_ raw: String, defaultEngineId: String) -> ResolvedTarget? {
                 url: target,
                 title: "\(verb)「\(query)」",
                 isUrl: false,
+                isPrefixCommand: true,
                 iconSymbol: isAiChat ? "sparkles" : "magnifyingglass",
                 badge: eng.label,
                 clipboardText: isAiChat ? query : nil
@@ -250,6 +252,7 @@ func resolveInput(_ raw: String, defaultEngineId: String) -> ResolvedTarget? {
             url: resolvedUrl,
             title: text,
             isUrl: true,
+            isPrefixCommand: false,
             iconSymbol: "globe",
             badge: hasExplicitScheme ? "网址" : "打开网址",
             clipboardText: nil
@@ -265,6 +268,7 @@ func resolveInput(_ raw: String, defaultEngineId: String) -> ResolvedTarget? {
         url: target,
         title: "\(engine.label) 搜索「\(text)」",
         isUrl: false,
+        isPrefixCommand: false,
         iconSymbol: "magnifyingglass",
         badge: engine.label,
         clipboardText: nil
@@ -345,11 +349,19 @@ private func buildSearchBlob(title: String, url: String, extra: String = "") -> 
     let lowerTitle = title.lowercased()
     let lowerUrl = url.lowercased()
     let lowerExtra = extra.lowercased()
-    let prefix = lowerExtra.isEmpty ? lowerTitle : "\(lowerTitle) \(lowerExtra)"
-    if let decoded = url.removingPercentEncoding?.lowercased(), decoded != lowerUrl {
-        return "\(prefix) \(lowerUrl) \(decoded)"
+    let compactTitle = lowerTitle.replacingOccurrences(of: " ", with: "")
+    let compactExtra = lowerExtra.replacingOccurrences(of: " ", with: "")
+    var parts = [lowerTitle]
+    if compactTitle != lowerTitle { parts.append(compactTitle) }
+    if !lowerExtra.isEmpty {
+        parts.append(lowerExtra)
+        if compactExtra != lowerExtra { parts.append(compactExtra) }
     }
-    return "\(prefix) \(lowerUrl)"
+    parts.append(lowerUrl)
+    if let decoded = url.removingPercentEncoding?.lowercased(), decoded != lowerUrl {
+        parts.append(decoded)
+    }
+    return parts.joined(separator: " ")
 }
 
 func canonicalizeUrl(_ raw: String) -> String {
@@ -387,7 +399,8 @@ final class ChromeHistoryStore {
             guard let self = self else { return }
             self.lock.lock()
             let now = Date()
-            let shouldSkip = self.isRefreshing || (!force && now.timeIntervalSince(self.lastRefreshDate) < minInterval)
+            let wasDenied = self.accessDenied
+            let shouldSkip = self.isRefreshing || (!force && !wasDenied && now.timeIntervalSince(self.lastRefreshDate) < minInterval)
             let prevFingerprint = self.lastHistoryFingerprint
             if !shouldSkip {
                 self.isRefreshing = true
@@ -399,7 +412,7 @@ final class ChromeHistoryStore {
             let loadedOpenTabs = self.loadOpenChromeTabs()
 
             let currentFingerprint = self.computeHistoryFingerprint()
-            let shouldReloadDisk = force || currentFingerprint.isEmpty || currentFingerprint != prevFingerprint
+            let shouldReloadDisk = force || wasDenied || currentFingerprint.isEmpty || currentFingerprint != prevFingerprint
 
             var loadedRecent: [ChromeItem]? = nil
             var loadedBookmarks: [ChromeItem]? = nil
@@ -418,13 +431,27 @@ final class ChromeHistoryStore {
                 self.recentItems = r
                 self.bookmarks = b
                 self.accessDenied = d
-                if !currentFingerprint.isEmpty {
-                    self.lastHistoryFingerprint = currentFingerprint
-                }
+                // Only cache fingerprint when read succeeded so granting Full Disk Access takes effect immediately
+                self.lastHistoryFingerprint = d ? "" : currentFingerprint
             }
+            let statusPayload: [String: Any] = [
+                "recent": self.recentItems.count,
+                "bookmarks": self.bookmarks.count,
+                "bookmarksInFolders": self.bookmarks.filter { !$0.folderLabel.isEmpty }.count,
+                "openTabs": self.openTabs.count,
+                "denied": self.accessDenied,
+                "updatedAt": Int(Date().timeIntervalSince1970)
+            ]
             self.lastRefreshDate = Date()
             self.isRefreshing = false
             self.lock.unlock()
+
+            if let supportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+                let statusFile = supportDir.appendingPathComponent("MiniSearch/sync_status.json")
+                if let data = try? JSONSerialization.data(withJSONObject: statusPayload, options: [.prettyPrinted]) {
+                    try? data.write(to: statusFile, options: .atomic)
+                }
+            }
 
             if let onUpdated = onUpdated {
                 DispatchQueue.main.async {
@@ -1494,7 +1521,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         var seenCanonicalUrls = Set<String>()
         var seenSearchTitles = Set<String>()
 
-        if let resolved = resolveInput(query, defaultEngineId: defaultEngineId) {
+        let resolved = resolveInput(query, defaultEngineId: defaultEngineId)
+        func appendResolvedRow() {
+            guard let resolved = resolved else { return }
             newRows.append(RowItem(
                 title: resolved.title,
                 subtitle: resolved.url,
@@ -1594,10 +1623,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 if newRows.count >= 7 { break }
             }
         } else {
-            // Non-empty query: prioritize Chrome Bookmarks & Bookmark Folders + Open Tabs FIRST,
-            // then local MiniSearch history, then ordinary Chrome history & searches!
             let chromeMatches = chromeHistoryStore.search(query, limit: 16)
-            for item in chromeMatches where item.kind == .bookmark || item.kind == .openTab {
+            let bookmarkMatches = chromeMatches.filter { $0.kind == .bookmark }
+            let isPlainSearch = (resolved != nil && !resolved!.isUrl && !resolved!.isPrefixCommand)
+
+            if isPlainSearch && !bookmarkMatches.isEmpty {
+                // Promote matching Chrome Bookmarks / Bookmark-Folder pages directly to ROW 0
+                // so typing e.g. "seedhub" + Enter opens your bookmarked official site immediately!
+                for bm in bookmarkMatches.prefix(4) {
+                    appendChromeItem(bm)
+                }
+                appendResolvedRow()
+            } else {
+                appendResolvedRow()
+                for bm in bookmarkMatches {
+                    appendChromeItem(bm)
+                    if newRows.count >= 7 { break }
+                }
+            }
+
+            for item in chromeMatches where item.kind == .openTab {
                 appendChromeItem(item)
                 if newRows.count >= 7 { break }
             }
